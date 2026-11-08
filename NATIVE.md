@@ -24,6 +24,15 @@ shared module.
 > silences it completely (patch: `libfprint-submit-sync-nullerror.patch`); worth
 > sending upstream alongside the driver MR.
 
+> **Firmware 11034** (TLS-GCM, key at another RAM address) is carried over from
+> `main` (#7, by skyshineb, who validated it there with the TOD driver). In this
+> native variant it is build-tested only. `test-tls.c` covers both ciphersuites
+> without hardware:
+>
+> ```
+> gcc test-tls.c goodix_tls.c $(pkg-config --cflags --libs gio-2.0 openssl) -o test-tls && ./test-tls
+> ```
+
 ## Why a separate variant
 
 TOD ships the driver as a standalone shared object that Ubuntu's libfprint loads
