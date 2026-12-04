@@ -20,8 +20,9 @@ sensor's RAM through the `0xF2` memory command.
 - **Hardware** — Goodix **GXFP5187** SPI sensor (ACPI id `GXFP5187`), as found in
   the Huawei MateBook X Pro (`MACH-WX9`); firmware `GF3288_ST411SEC_APP_11033`
   (TLS-CBC) or `GF3288_ST411SEC_APP_11034` (TLS-GCM).
-- **What works** — enrolment and verification through `fprintd` and GNOME
-  Settings; session unlock and `sudo`. Open matcher, no NBIS, no Intel ME/SGX.
+- **What works** — enrolment, verification and identification through `fprintd`
+  and GNOME Settings; session unlock and `sudo`, also with several enrolled
+  fingers. Open matcher, no NBIS, no Intel ME/SGX.
 - **Install** — `sudo ./install.sh` does everything (dependencies, build,
   system settings, spidev bind). See [Building](#building) and the
   [spidev prerequisite](#runtime-prerequisite-spidev-node) for the manual steps.
@@ -57,9 +58,10 @@ sensor's RAM through the `0xF2` memory command.
 | `FpImageDevice` → `FpDevice` rework (away from NBIS) | ✅ builds, loads, discovers, opens |
 | Enrolment through **GNOME Settings** | ✅ fingerprint recorded (`right-index-finger`) |
 | **Verification through `fprintd`** | ✅ `verify-match` on the right finger, rejection on another |
+| **Identification** (`identify`, several enrolled fingers) | ✅ one capture scored against the whole gallery |
 
-The driver captures, enrols and **verifies** a fingerprint without going
-through NBIS.
+The driver captures, enrols, **verifies** and **identifies** a fingerprint
+without going through NBIS.
 
 ## Why a dedicated matcher (and not NBIS)
 
