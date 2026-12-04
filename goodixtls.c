@@ -1933,6 +1933,9 @@ typedef struct
   int             stage;   /* vue en cours */
   int             polls;   /* polls done in the current state */
   gboolean        verifying;
+  gboolean        identifying; /* match the capture against a gallery */
+  GPtrArray      *gallery; /* identify: candidate prints (strong refs) */
+  FpPrint        *matched; /* identify: gallery print with the best score */
   int             threshold; /* decision threshold for the template's size */
   GxSiftIsland   *island;  /* coverage accumulated, for enrolment guidance */
 } GxTask;
@@ -2011,7 +2014,7 @@ gx_capture_thread (GTask *task, gpointer src, gpointer data, GCancellable *c)
    * enriches the template without asking the user for more gestures. They are
    * captured here but handed to the main loop for merging — the state
    * machine's data must only be mutated there. */
-  if (w->ok && w->feat->n >= 8 && !t->verifying)
+  if (w->ok && w->feat->n >= 8 && !t->verifying && !t->identifying)
     {
       int extra;
 
@@ -2110,6 +2113,8 @@ gx_task_free (GxTask *t)
     return;
   if (t->views)
     g_ptr_array_free (t->views, TRUE);
+  g_clear_pointer (&t->gallery, g_ptr_array_unref);
+  g_clear_object (&t->matched);
   g_clear_pointer (&t->probe, gx_sift_free);
   g_clear_pointer (&t->island, gx_sift_island_free);
   g_free (t);
@@ -2210,7 +2215,7 @@ gx_poll_off (gpointer user_data)
     {
       fpi_device_report_finger_status (dev, FP_FINGER_STATUS_NONE);
       /* vue suivante, ou fin */
-      if (t->verifying || t->stage >= GX_ENROLL_STAGES)
+      if (t->verifying || t->identifying || t->stage >= GX_ENROLL_STAGES)
         fpi_ssm_jump_to_state (ssm, GX_ST_DONE);
       else
         fpi_ssm_jump_to_state (ssm, GX_ST_WAIT_ON);
@@ -2218,6 +2223,52 @@ gx_poll_off (gpointer user_data)
       return G_SOURCE_REMOVE;
     }
   return G_SOURCE_CONTINUE;
+}
+
+/* Fused score of one capture against a single template print (its enrolled
+ * views plus the adaptive store acquired for it), also returning the decision
+ * threshold that goes with that template's size. Used by the identify path;
+ * the verify path keeps its own copy of this logic, predating identify. */
+static int
+gx_score_print (FpPrint *print, GxSiftFeatures *probe, int *threshold_out)
+{
+  g_autoptr(GPtrArray) views = gx_views_from_print (print);
+  g_autofree gchar *apath = gx_adapt_path (print);
+  g_autoptr(GPtrArray) extra = gx_adapt_load (apath);
+  g_autofree guint8 *seen = g_new0 (guint8, probe->n ? probe->n : 1);
+  int fused = 0;
+  guint i;
+
+  gx_adapt_cap (extra, views->len);
+  *threshold_out = gx_match_threshold (views->len + extra->len);
+
+  /* Same fusion rule as verify: a capture point counts once, however many
+   * template views explain it. */
+  for (i = 0; i < views->len; i++)
+    gx_sift_match_mask (g_ptr_array_index (views, i), probe, seen);
+  for (i = 0; i < extra->len; i++)
+    gx_sift_match_mask (g_ptr_array_index (extra, i), probe, seen);
+  for (i = 0; i < probe->n; i++)
+    fused += seen[i];
+  return fused;
+}
+
+/* Identify reports the scan itself as well as the match: libfprint expects the
+ * recognised print even when no gallery entry matches (fprintd uses it for
+ * duplicate detection). This driver stores nothing on the device, so a
+ * throw-away FpPrint carrying the capture's descriptors is enough. The object
+ * is floating: ownership passes to the identify report. */
+static FpPrint *
+gx_scan_print_new (FpDevice *dev, GxSiftFeatures *probe)
+{
+  g_autoptr(GPtrArray) views = g_ptr_array_new ();
+  FpPrint *print = fp_print_new (dev);
+
+  g_ptr_array_add (views, probe);       /* borrowed, serialised below only */
+  fpi_print_set_type (print, FPI_PRINT_RAW);
+  fpi_print_set_device_stored (print, FALSE);
+  g_object_set (print, "fpi-data", gx_views_to_variant (views), NULL);
+  return print;
 }
 
 static void
@@ -2261,7 +2312,7 @@ gx_capture_done (GObject *src, GAsyncResult *res, gpointer user_data)
       if (why == FP_DEVICE_RETRY_TOO_SHORT)
         fp_info ("finger lifted before the capture finished");
 
-      if (t->verifying)
+      if (t->verifying || t->identifying)
         {
           fpi_ssm_mark_failed (ssm, fpi_device_retry_new (why));
           return;
@@ -2269,6 +2320,41 @@ gx_capture_done (GObject *src, GAsyncResult *res, gpointer user_data)
       /* unusable press: ask again without advancing the stage */
       fpi_device_enroll_progress (dev, t->stage, NULL,
                                   fpi_device_retry_new (why));
+    }
+  else if (t->identifying)
+    {
+      /* Score the capture against the whole gallery and keep the best
+       * candidate. fprintd passes every enrolled print when the user is not
+       * asked for a specific finger ("any") — the normal unlock path: with
+       * several fingers enrolled, verifying against a single template would
+       * ignore all the others. */
+      guint i;
+      int best = 0, best_threshold = 0;
+      FpPrint *best_print = NULL;
+
+      for (i = 0; i < t->gallery->len; i++)
+        {
+          FpPrint *candidate = g_ptr_array_index (t->gallery, i);
+          int threshold = 0;
+          int fused = gx_score_print (candidate, f, &threshold);
+
+          if (fused > best)
+            {
+              best = fused;
+              best_threshold = threshold;
+              best_print = candidate;
+            }
+        }
+      t->best = best;
+      t->threshold = best_threshold;
+      g_clear_object (&t->matched);
+      if (best_print)
+        t->matched = g_object_ref (best_print);
+      t->tries++;
+      g_clear_pointer (&t->probe, gx_sift_free);
+      t->probe = f;
+      fp_info ("identify: attempt %d -> %d matches (threshold %d, %u prints)",
+               t->tries, best, best_threshold, t->gallery->len);
     }
   else if (t->verifying)
     {
@@ -2368,7 +2454,7 @@ gx_capture_done (GObject *src, GAsyncResult *res, gpointer user_data)
    * for the lift first held the answer back until the user took the finger
    * away, which reads as the sensor not working. Only enrolment, which needs
    * a fresh press per stage, waits for the release. */
-  if (t->verifying)
+  if (t->verifying || t->identifying)
     {
       fpi_ssm_jump_to_state (ssm, GX_ST_DONE);
       return;
@@ -2664,6 +2750,43 @@ gx_verify_done (FpiSsm *ssm, FpDevice *dev, GError *error)
   fpi_device_verify_complete (dev, NULL);
 }
 
+/* --- identification completion -------------------------------------- */
+static void
+gx_identify_done (FpiSsm *ssm, FpDevice *dev, GError *error)
+{
+  GxTask *t = fpi_ssm_get_data (ssm);
+
+  if (error)
+    {
+      if (error->domain == FP_DEVICE_RETRY)
+        fpi_device_identify_report (dev, NULL, NULL, g_steal_pointer (&error));
+      fpi_device_identify_complete (dev, error);
+      return;
+    }
+  if (!t->probe)
+    {
+      fpi_device_identify_report (dev, NULL, NULL,
+                                  fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
+      fpi_device_identify_complete (dev, NULL);
+      return;
+    }
+
+  fp_info ("identify: %d matches in %d attempt(s) (threshold %d, %u prints)",
+           t->best, t->tries, t->threshold,
+           t->gallery ? t->gallery->len : 0);
+
+  /* A match is reported only when the winning candidate clears its own
+   * template's threshold; otherwise the capture is a no-match for the whole
+   * gallery. The verify path's adaptive store is deliberately not fed from
+   * identify: the scores of a foreign finger against the best candidate would
+   * otherwise be recorded as that template degrading. */
+  fpi_device_identify_report (dev,
+                              (t->matched && t->threshold > 0 &&
+                               t->best >= t->threshold) ? t->matched : NULL,
+                              gx_scan_print_new (dev, t->probe), NULL);
+  fpi_device_identify_complete (dev, NULL);
+}
+
 static void
 gx_dev_enroll (FpDevice *dev)
 {
@@ -2705,6 +2828,30 @@ gx_dev_verify (FpDevice *dev)
   fpi_ssm_start (ssm, gx_verify_done);
 }
 
+/* Identify: fprintd passes the whole enrolled gallery when the user is not
+ * asked for a specific finger, i.e. for session unlock. Without this vfunc
+ * fprintd falls back to verifying the first print of the gallery only, so a
+ * second enrolled finger would make the first one be ignored. */
+static void
+gx_dev_identify (FpDevice *dev)
+{
+  FpiSsm *ssm = fpi_ssm_new (dev, gx_run_state, GX_ST_NUM);
+  GxTask *t = g_new0 (GxTask, 1);
+  GPtrArray *prints = NULL;
+  guint i;
+
+  t->identifying = TRUE;
+  fpi_device_get_identify_data (dev, &prints);
+  t->gallery = g_ptr_array_new_with_free_func (g_object_unref);
+  if (prints)
+    for (i = 0; i < prints->len; i++)
+      g_ptr_array_add (t->gallery,
+                       g_object_ref (g_ptr_array_index (prints, i)));
+
+  fpi_ssm_set_data (ssm, t, (GDestroyNotify) gx_task_free);
+  fpi_ssm_start (ssm, gx_identify_done);
+}
+
 /* ------------------------------------------------------------------ */
 
 static void
@@ -2742,6 +2889,7 @@ fpi_device_goodixtls_class_init (FpiDeviceGoodixTlsClass *klass)
   dev_class->close = gx_dev_close;
   dev_class->enroll = gx_dev_enroll;
   dev_class->verify = gx_dev_verify;
+  dev_class->identify = gx_dev_identify;
 
   G_OBJECT_CLASS (klass)->finalize = fpi_device_goodixtls_finalize;
 
