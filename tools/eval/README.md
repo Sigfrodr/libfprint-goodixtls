@@ -120,6 +120,14 @@ If your matcher decides on the whole enrolled gallery rather than its best singl
 view, also export the optional `fpeval_score_gallery()`; the harness then uses it
 in place of the best-of-gallery rule.
 
+[`plugin/gq_sigfm71.c`](plugin/gq_sigfm71.c) (contributed by @szlukabence on issue
+#5) shows both cases on GodsQuantum's GXFP51A0 matcher at `matebook13-rel71.30`:
+best single view by default, and with `-DGQ_RESCUE` the driver's full decision,
+which retries near misses with a per-view pixel check. It never sums scores across
+views. On the contributor's 121 captures (4 fingers, 20 enrolled views, threshold
+7), the rescue lowered false rejects from 13.2 % to 7.8 % with no new false accept
+(0 / 1815).
+
 ## This driver's matcher (GXFP5187)
 
 [`plugin/goodix_rootsift.c`](plugin/goodix_rootsift.c) wraps `goodix_sift.c`, the
