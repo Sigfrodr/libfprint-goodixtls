@@ -65,6 +65,14 @@
  */
 #define GOODIX_PSK_ADDR 0x20007f0c       /* GF3288_ST411SEC_APP_11033 */
 #define GOODIX_PSK_ADDR_11034 0x20012d68 /* GF3288_ST411SEC_APP_11034 */
+/* The address MOVES between firmware revisions of the same GF3288 generation:
+ * 0x20012d68 on GF3288_ST411SEC_APP_11034 (GXFP5187), 0x20007f14 on
+ * GF3288_ST411SEC_APP_14003 (GXFP51A7). Reading the wrong one
+ * does not fail loudly: it returns eight zeros and the first forty key bytes,
+ * the read reports full length, and the only symptom is a handshake dying with
+ * "cipher operation failed". Located on a GXFP51A7 by reading a 128-byte window
+ * at 0x20007f00 with 0xF2: a clean 48-byte high-entropy block at +0x14. */
+#define GOODIX_PSK_ADDR_GXFP51A7 0x20007f14
 #define GOODIX_PSK_LEN 48
 #define GOODIX_TLS_IDENTITY "Client_identity"
 
